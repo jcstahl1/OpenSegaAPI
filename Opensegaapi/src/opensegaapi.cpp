@@ -40,6 +40,8 @@ const GUID OPEN_EAXPROPERTYID_EAX40_FXSlot3;
 
 #include <concurrent_queue.h>
 #include <functional>
+#include <cstdint>
+#include <cstring>
 
 struct OPEN_segaapiBuffer_t;
 
@@ -65,34 +67,26 @@ void info(const char* format, ...)
 class XA2Callback : public IXAudio2VoiceCallback
 {
 public:
-	void __stdcall OnVoiceProcessingPassStart(UINT32 BytesRequired) override
-	{
-	}
-
-	void __stdcall OnVoiceProcessingPassEnd() override
-	{
-	}
-
-	void __stdcall OnStreamEnd() override
-	{
-	}
-
-	void __stdcall OnBufferStart(void*) override
-	{
-	}
-
-	void __stdcall OnLoopEnd(void*) override
-	{
-	}
-
-	void __stdcall OnVoiceError(void*, HRESULT) override
-	{
-	}
-
+	void __stdcall OnVoiceProcessingPassStart(UINT32 BytesRequired) override {}
+	void __stdcall OnVoiceProcessingPassEnd() override {}
+	void __stdcall OnStreamEnd() override {}
+	void __stdcall OnBufferStart(void*) override {}
+	void __stdcall OnLoopEnd(void*) override {}
+	void __stdcall OnVoiceError(void*, HRESULT) override {}
 	void __stdcall OnBufferEnd(void* cxt) override;
 
 public:
-	OPEN_segaapiBuffer_t * buffer;
+	OPEN_segaapiBuffer_t* buffer;
+};
+
+// Per-submit context. For non-loop submissions, allocated on heap and freed in OnBufferEnd.
+// For loop submissions, we keep one persistent instance in the buffer to avoid leaks.
+struct SubmittedCtx
+{
+	XAUDIO2_BUFFER buf{};
+	uint8_t* ownedAudio = nullptr;    // optional snapshot buffer
+	unsigned int ownedBytes = 0;
+	bool persistent = false;          // true for the loop ctx stored in OPEN_segaapiBuffer_t
 };
 
 struct OPEN_segaapiBuffer_t
@@ -116,7 +110,7 @@ struct OPEN_segaapiBuffer_t
 
 	WAVEFORMATEX xaFormat;
 
-	XAUDIO2_BUFFER xaBuffer;
+	XAUDIO2_BUFFER xaBuffer; // legacy (no longer used for SubmitSourceBuffer; kept to minimize restructuring)
 	IXAudio2SourceVoice* xaVoice;
 
 	float sendVolumes[7];
@@ -139,104 +133,236 @@ struct OPEN_segaapiBuffer_t
 		unsigned int loopEnd;
 	};
 	concurrency::concurrent_queue<PendingBuffer> pendingBuffers;
+
+	// Persistent context for infinite-loop submissions (prevents heap leaks because OnBufferEnd won't fire).
+	SubmittedCtx loopCtx;
+	bool loopCtxActive = false;
 };
+
+static unsigned int bufferSampleSize(OPEN_segaapiBuffer_t* buffer)
+{
+	return buffer->channels * ((buffer->sampleFormat == OPEN_HASF_SIGNED_16PCM) ? 2 : 1);
+}
+
+static void freeOwnedAudio(SubmittedCtx& ctx)
+{
+	if (ctx.ownedAudio)
+	{
+		delete[] ctx.ownedAudio;
+		ctx.ownedAudio = nullptr;
+		ctx.ownedBytes = 0;
+	}
+}
+
+// Submits a segment either by referencing the original buffer or by snapshot-copying the segment.
+// Snapshot-copying is recommended for mapped/user memory to prevent tearing when the game rewrites the buffer.
+static void submitSegment(
+	OPEN_segaapiBuffer_t* buffer,
+	unsigned int startOffsetBytes,
+	unsigned int endOffsetBytes,
+	bool doLoop,
+	unsigned int loopStartBytes,
+	unsigned int loopEndBytes
+)
+{
+	if (!buffer || !buffer->xaVoice || !buffer->data || buffer->size == 0)
+		return;
+
+	const unsigned int sampleSize = bufferSampleSize(buffer);
+	if (sampleSize == 0)
+		return;
+
+	// Align to frame boundaries to avoid truncation artifacts
+	startOffsetBytes -= (startOffsetBytes % sampleSize);
+	endOffsetBytes   -= (endOffsetBytes % sampleSize);
+
+	if (endOffsetBytes <= startOffsetBytes)
+	{
+		startOffsetBytes = 0;
+		endOffsetBytes = (unsigned int)buffer->size;
+		endOffsetBytes -= (endOffsetBytes % sampleSize);
+		if (endOffsetBytes <= startOffsetBytes)
+			return;
+	}
+
+	// Copy-on-submit if caller supplies/mapped memory (highest risk of being rewritten while playing)
+	const bool shouldSnapshot =
+		(!buffer->ownsData); // user/mapped memory (or reused) -> snapshot to stabilize
+
+	const unsigned int regionBytes = endOffsetBytes - startOffsetBytes;
+
+	SubmittedCtx* ctx = nullptr;
+
+	if (doLoop)
+	{
+		// Use persistent loop context to avoid heap leaks (OnBufferEnd may never fire for infinite loop).
+		ctx = &buffer->loopCtx;
+		ctx->persistent = true;
+
+		// If we are replacing an existing loop, stop/flush first to ensure XAudio2 is no longer using old pointers.
+		// This avoids dangling pointer use when swapping loop audio.
+		if (buffer->loopCtxActive)
+		{
+			buffer->xaVoice->Stop();
+			buffer->xaVoice->FlushSourceBuffers();
+			buffer->loopCtxActive = false;
+		}
+
+		freeOwnedAudio(*ctx);
+		std::memset(&ctx->buf, 0, sizeof(ctx->buf));
+	}
+	else
+	{
+		// One-shot submission: heap allocate and free in OnBufferEnd
+		ctx = new SubmittedCtx{};
+		ctx->persistent = false;
+	}
+
+	ctx->buf.Flags = 0;
+	ctx->buf.pContext = ctx;
+
+	if (shouldSnapshot)
+	{
+		ctx->ownedAudio = new uint8_t[regionBytes];
+		ctx->ownedBytes = regionBytes;
+		std::memcpy(ctx->ownedAudio, buffer->data + startOffsetBytes, regionBytes);
+
+		ctx->buf.pAudioData = ctx->ownedAudio;
+		ctx->buf.AudioBytes = regionBytes;
+
+		// With snapshots, play starts at 0
+		ctx->buf.PlayBegin = 0;
+		ctx->buf.PlayLength = regionBytes / sampleSize;
+
+		if (doLoop)
+		{
+			// Make loop points relative to snapshot start
+			unsigned int relLoopStart = 0;
+			unsigned int relLoopEnd = 0;
+
+			if (loopStartBytes >= startOffsetBytes && loopEndBytes <= endOffsetBytes && loopEndBytes > loopStartBytes)
+			{
+				relLoopStart = (loopStartBytes - startOffsetBytes) / sampleSize;
+				relLoopEnd = (loopEndBytes - startOffsetBytes) / sampleSize;
+
+				if (relLoopEnd <= ctx->buf.PlayLength && relLoopEnd > relLoopStart)
+				{
+					ctx->buf.LoopBegin = relLoopStart;
+					ctx->buf.LoopLength = relLoopEnd - relLoopStart;
+					ctx->buf.LoopCount = XAUDIO2_LOOP_INFINITE;
+				}
+			}
+		}
+	}
+	else
+	{
+		// Reference original stable memory (allocated by us)
+		ctx->buf.pAudioData = buffer->data;
+		ctx->buf.AudioBytes = (unsigned int)buffer->size;
+
+		unsigned int playBegin = startOffsetBytes / sampleSize;
+		unsigned int playLength = regionBytes / sampleSize;
+
+		ctx->buf.PlayBegin = playBegin;
+		ctx->buf.PlayLength = playLength;
+
+		if (doLoop)
+		{
+			unsigned int loopBegin = loopStartBytes / sampleSize;
+			unsigned int loopEnd = loopEndBytes / sampleSize;
+			unsigned int playEnd = playBegin + playLength;
+
+			if (loopBegin >= playBegin && loopEnd <= playEnd && loopEnd > loopBegin)
+			{
+				ctx->buf.LoopBegin = loopBegin;
+				ctx->buf.LoopLength = loopEnd - loopBegin;
+				ctx->buf.LoopCount = XAUDIO2_LOOP_INFINITE;
+			}
+		}
+	}
+
+	HRESULT hr = buffer->xaVoice->SubmitSourceBuffer(&ctx->buf);
+	if (FAILED(hr))
+	{
+		info("submitSegment: SubmitSourceBuffer failed: 0x%08x", hr);
+
+		// Cleanup on failure
+		freeOwnedAudio(*ctx);
+		if (!ctx->persistent)
+			delete ctx;
+		return;
+	}
+
+	if (doLoop)
+		buffer->loopCtxActive = true;
+}
 
 void XA2Callback::OnBufferEnd(void* cxt)
 {
 	info("XA2Callback::OnBufferEnd - Buffer finished playing");
 
-	std::function<void()> entry;
-
-	while (!buffer->defers.empty())
+	// Free per-submit heap contexts (one-shot). Persistent loop ctx is not freed here.
+	if (cxt)
 	{
-		XAUDIO2_VOICE_STATE vs;
-		buffer->xaVoice->GetState(&vs);
-
-		if (vs.BuffersQueued > 0)
+		auto* ctx = static_cast<SubmittedCtx*>(cxt);
+		if (!ctx->persistent)
 		{
-			buffer->xaVoice->FlushSourceBuffers();
-			return;
-		}
-
-		if (buffer->defers.try_pop(entry))
-		{
-			entry();
+			freeOwnedAudio(*ctx);
+			delete ctx;
 		}
 	}
-	
-	OPEN_segaapiBuffer_t::PendingBuffer pending;
-	if (buffer->pendingBuffers.try_pop(pending)) // Try to submit any pending buffers from our overflow queue
+
+	// Execute deferred operations when the queue drains (do NOT flush here).
+	std::function<void()> entry;
+	for (;;)
+	{
+		XAUDIO2_VOICE_STATE vs{};
+		if (buffer->xaVoice)
+			buffer->xaVoice->GetState(&vs);
+
+		if (vs.BuffersQueued > 0)
+			break;
+
+		if (!buffer->defers.try_pop(entry))
+			break;
+
+		entry();
+	}
+
+	// Submit pending buffer from overflow queue (if any)
+	OPEN_segaapiBuffer_t::PendingBuffer pending{};
+	XAUDIO2_VOICE_STATE vs{};
+	if (buffer->xaVoice)
+		buffer->xaVoice->GetState(&vs);
+
+	// Only submit when we are below a safe queue size
+	const int MAX_XAUDIO_BUFFERS = 60;
+	if (vs.BuffersQueued < MAX_XAUDIO_BUFFERS && buffer->pendingBuffers.try_pop(pending))
 	{
 		info("XA2Callback::OnBufferEnd - Submitting pending buffer from queue");
-
-		unsigned int sampleSize = buffer->channels * ((buffer->sampleFormat == OPEN_HASF_SIGNED_16PCM) ? 2 : 1);
-
-		XAUDIO2_BUFFER xaBuffer = { 0 };
-		xaBuffer.Flags = 0;
-		xaBuffer.AudioBytes = buffer->size;
-		xaBuffer.pAudioData = buffer->data;
-
-		unsigned int playBegin = pending.startOffset / sampleSize;
-		unsigned int playLength = (pending.endOffset - pending.startOffset) / sampleSize;
-
-		if (pending.isLoop)
-		{
-			unsigned int loopBegin = pending.loopStart / sampleSize;
-			unsigned int loopEnd = pending.loopEnd / sampleSize;
-			unsigned int playEnd = playBegin + playLength;
-			
-			if (loopBegin >= playBegin && loopEnd <= playEnd) // Only enable looping if ENTIRE loop region fits within play region
-			{
-				xaBuffer.PlayBegin = playBegin;
-				xaBuffer.PlayLength = playLength;
-				xaBuffer.LoopBegin = loopBegin;
-				xaBuffer.LoopLength = loopEnd - loopBegin;
-				xaBuffer.LoopCount = XAUDIO2_LOOP_INFINITE;
-			}
-			else
-			{
-				xaBuffer.PlayBegin = playBegin;
-				xaBuffer.PlayLength = playLength;
-				xaBuffer.LoopBegin = 0;
-				xaBuffer.LoopLength = 0;
-				xaBuffer.LoopCount = 0;
-			}
-		}
-		else
-		{
-			xaBuffer.PlayBegin = playBegin;
-			xaBuffer.PlayLength = playLength;
-			xaBuffer.LoopBegin = 0;
-			xaBuffer.LoopLength = 0;
-			xaBuffer.LoopCount = 0;
-		}
-
-		HRESULT hr = buffer->xaVoice->SubmitSourceBuffer(&xaBuffer);
-		if (FAILED(hr))
-		{
-			info("XA2Callback::OnBufferEnd - Failed to submit pending buffer: 0x%08x", hr);
-		}
-		else
-		{
-			info("XA2Callback::OnBufferEnd - Successfully submitted pending buffer");
-		}
+		submitSegment(
+			buffer,
+			pending.startOffset,
+			pending.endOffset,
+			pending.isLoop,
+			pending.loopStart,
+			pending.loopEnd
+		);
 	}
 }
 
 template <typename TFn>
 void defer_buffer_call(OPEN_segaapiBuffer_t* buffer, const TFn& fn)
 {
-	if (buffer->xaVoice)
+	// Do not flush here (flushing causes audible discontinuities).
+	// Instead, queue the op to run when the buffer queue drains in OnBufferEnd.
+	if (buffer && buffer->xaVoice)
 	{
-		XAUDIO2_VOICE_STATE vs;
+		XAUDIO2_VOICE_STATE vs{};
 		buffer->xaVoice->GetState(&vs);
-
 		if (vs.BuffersQueued > 0)
 		{
 			buffer->defers.push(fn);
-
-			buffer->xaVoice->FlushSourceBuffers();
-
 			return;
 		}
 	}
@@ -315,7 +441,7 @@ static void dumpWaveBuffer(const char* path, unsigned int channels, unsigned int
 	wave_data.subChunkID[2] = 't';
 	wave_data.subChunkID[3] = 'a';
 
-	wave_data.subChunk2Size = size;
+	wave_data.subChunk2Size = (long)size;
 
 	fwrite(&wave_data, sizeof(struct WAVE_Data), 1, soundFile);
 	fwrite(data, wave_data.subChunk2Size, 1, soundFile);
@@ -323,121 +449,16 @@ static void dumpWaveBuffer(const char* path, unsigned int channels, unsigned int
 	fclose(soundFile);
 }
 
-static unsigned int bufferSampleSize(OPEN_segaapiBuffer_t* buffer)
-{
-	return buffer->channels * ((buffer->sampleFormat == OPEN_HASF_SIGNED_16PCM) ? 2 : 1);
-}
-
 static void updateSynthOnPlay(OPEN_segaapiBuffer_t* buffer, unsigned int offset, size_t length)
 {
-	// TODO
-	//// synth
-	//if (buffer->synthesizer)
-	//{
-	//	if (!buffer->synth->voices)
-	//	{
-	//		struct tsf_voice *voice = new tsf_voice;
-	//		memset(voice, 0, sizeof(tsf_voice));
-
-	//		auto region = buffer->region;
-
-	//		TSF_BOOL doLoop; float filterQDB;
-	//		voice->playingPreset = -1;
-
-	//		voice->region = region;
-	//		voice->noteGainDB = 0.0f - region->volume;
-
-	//		tsf_voice_calcpitchratio(voice, 0, buffer->synth->outSampleRate);
-	//		// The SFZ spec is silent about the pan curve, but a 3dB pan law seems common. This sqrt() curve matches what Dimension LE does; Alchemy Free seems closer to sin(adjustedPan * pi/2).
-	//		voice->panFactorLeft = TSF_SQRTF(0.5f - region->pan);
-	//		voice->panFactorRight = TSF_SQRTF(0.5f + region->pan);
-
-	//		// Offset/end.
-	//		voice->sourceSamplePosition = region->offset;
-
-	//		// Loop.
-	//		doLoop = (region->loop_mode != TSF_LOOPMODE_NONE && region->loop_start < region->loop_end);
-	//		voice->loopStart = (doLoop ? region->loop_start : 0);
-	//		voice->loopEnd = (doLoop ? region->loop_end : 0);
-
-	//		// Setup envelopes.
-	//		tsf_voice_envelope_setup(&voice->ampenv, &region->ampenv, 0, 0, TSF_TRUE, buffer->synth->outSampleRate);
-	//		tsf_voice_envelope_setup(&voice->modenv, &region->modenv, 0, 0, TSF_FALSE, buffer->synth->outSampleRate);
-
-	//		// Setup lowpass filter.
-	//		filterQDB = region->initialFilterQ / 10.0f;
-	//		voice->lowpass.QInv = 1.0 / TSF_POW(10.0, (filterQDB / 20.0));
-	//		voice->lowpass.z1 = voice->lowpass.z2 = 0;
-	//		voice->lowpass.active = (region->initialFilterFc </*=*/ 13500);
-	//		if (voice->lowpass.active) tsf_voice_lowpass_setup(&voice->lowpass, tsf_cents2Hertz((float)region->initialFilterFc) / buffer->synth->outSampleRate);
-
-	//		// Setup LFO filters.
-	//		tsf_voice_lfo_setup(&voice->modlfo, region->delayModLFO, region->freqModLFO, buffer->synth->outSampleRate);
-	//		tsf_voice_lfo_setup(&voice->viblfo, region->delayVibLFO, region->freqVibLFO, buffer->synth->outSampleRate);
-
-	//		voice->pitchInputTimecents = (log(1.0) / log(2.0) * 1200);
-	//		voice->pitchOutputFactor = 1.0f;
-
-	//		buffer->synth->voices = voice;
-	//	}
-
-	//	buffer->synth->voices->region = buffer->region;
-
-	//	// make input
-	//	buffer->synth->outputmode = TSF_MONO;
-
-	//	auto soffset = offset;
-	//	auto slength = length;
-
-	//	if (offset == -1)
-	//	{
-	//		soffset = 0;
-	//	}
-
-	//	if (length == -1)
-	//	{
-	//		slength = buffer->size;
-	//	}
-
-	//	std::vector<float> fontSamples(slength / bufferSampleSize(buffer));
-	//	buffer->synth->fontSamples = &fontSamples[0];
-
-	//	buffer->region->end = double(fontSamples.size());
-
-	//	for (int i = 0; i < fontSamples.size(); i++)
-	//	{
-	//		if (buffer->sampleFormat == OPEN_HASF_UNSIGNED_8PCM)
-	//		{
-	//			fontSamples[i] = (buffer->data[soffset + i] / 128.0f) - 1.0f;
-	//		}
-	//		else if (buffer->sampleFormat == OPEN_HASF_SIGNED_16PCM)
-	//		{
-	//			fontSamples[i] = (*(int16_t*)&buffer->data[soffset + (i * 2)]) / 32768.0f;
-	//		}
-	//	}
-
-	//	std::vector<float> outSamples(slength / bufferSampleSize(buffer));
-	//	tsf_voice_render(buffer->synth, buffer->synth->voices, &outSamples[0], outSamples.size());
-
-	//	for (int i = 0; i < outSamples.size(); i++)
-	//	{
-	//		if (buffer->sampleFormat == OPEN_HASF_UNSIGNED_8PCM)
-	//		{
-	//			buffer->data[soffset + i] = (uint8_t)((outSamples[i] + 1.0f) * 128.0f);
-	//		}
-	//		else if (buffer->sampleFormat == OPEN_HASF_SIGNED_16PCM)
-	//		{
-	//			*(int16_t*)&buffer->data[soffset + (i * 2)] = outSamples[i] * 32768.0f;
-	//		}
-	//	}
-	//}
+	// TODO (unchanged)
 }
 
 static void resetBuffer(OPEN_segaapiBuffer_t* buffer)
 {
 	buffer->startLoop = 0;
-	buffer->endOffset = buffer->size;
-	buffer->endLoop = buffer->size;
+	buffer->endOffset = (unsigned int)buffer->size;
+	buffer->endLoop = (unsigned int)buffer->size;
 	buffer->loop = false;
 	buffer->paused = false;
 	buffer->playWithSetup = false;
@@ -509,12 +530,6 @@ static void updateBufferNew(OPEN_segaapiBuffer_t* buffer, unsigned int offset, s
 {
 	info("updateBufferNew offset=%08X length=%08X", offset, length);
 
-	if (!buffer->defers.empty())
-	{
-		info("updateBufferNew: DEFER!");
-		return;
-	}
-
 	if (buffer->xaVoice == NULL)
 	{
 		info("updateBufferNew: xaVoice is NULL!");
@@ -528,7 +543,7 @@ static void updateBufferNew(OPEN_segaapiBuffer_t* buffer, unsigned int offset, s
 		return;
 	}
 
-	XAUDIO2_VOICE_STATE vs;
+	XAUDIO2_VOICE_STATE vs{};
 	buffer->xaVoice->GetState(&vs);
 
 	info("updateBufferNew: buffersQueued=%d, playing=%d, loop=%d", vs.BuffersQueued, buffer->playing, buffer->loop);
@@ -543,18 +558,23 @@ static void updateBufferNew(OPEN_segaapiBuffer_t* buffer, unsigned int offset, s
 	}
 	else
 	{
-		actualEndOffset = actualStartOffset + length;
-		actualEndOffset = min(actualEndOffset, buffer->size);
+		actualEndOffset = actualStartOffset + (unsigned int)length;
+		actualEndOffset = min(actualEndOffset, (unsigned int)buffer->size);
 	}
 
-	actualStartOffset = min(actualStartOffset, buffer->size);
-	actualEndOffset = min(actualEndOffset, buffer->size);
+	actualStartOffset = min(actualStartOffset, (unsigned int)buffer->size);
+	actualEndOffset = min(actualEndOffset, (unsigned int)buffer->size);
+
+	// Align offsets to frames
+	actualStartOffset -= (actualStartOffset % sampleSize);
+	actualEndOffset -= (actualEndOffset % sampleSize);
 
 	if (actualEndOffset <= actualStartOffset)
 	{
 		info("updateBufferNew: Invalid range, using full buffer");
 		actualStartOffset = 0;
-		actualEndOffset = buffer->size;
+		actualEndOffset = (unsigned int)buffer->size;
+		actualEndOffset -= (actualEndOffset % sampleSize);
 	}
 
 	// If XAudio2 queue is getting full, add to our overflow queue instead
@@ -568,81 +588,34 @@ static void updateBufferNew(OPEN_segaapiBuffer_t* buffer, unsigned int offset, s
 		pending.startOffset = actualStartOffset;
 		pending.endOffset = actualEndOffset;
 		pending.isLoop = buffer->loop;
-		pending.loopStart = buffer->startLoop;
+		pending.loopStart = buffer->startLoop - (buffer->startLoop % sampleSize);
 		pending.loopEnd = min(buffer->endLoop, buffer->endOffset);
+		pending.loopEnd -= (pending.loopEnd % sampleSize);
 
 		buffer->pendingBuffers.push(pending);
 		return;
 	}
 
-	// Only flush if not playing to avoid audio glitches
+	// Only flush if not playing (avoid discontinuities)
 	if (!buffer->playing && vs.BuffersQueued > 0)
 	{
 		info("updateBufferNew: Flushing %d old buffers from stopped voice", vs.BuffersQueued);
 		buffer->xaVoice->FlushSourceBuffers();
 	}
 
-	buffer->xaBuffer.Flags = 0;
-	buffer->xaBuffer.AudioBytes = buffer->size;
-	buffer->xaBuffer.pAudioData = buffer->data;
+	unsigned int loopStart = buffer->startLoop - (buffer->startLoop % sampleSize);
+	unsigned int loopEnd = min(buffer->endLoop, buffer->endOffset);
+	loopEnd -= (loopEnd % sampleSize);
 
-	unsigned int playBegin = actualStartOffset / sampleSize;
-	unsigned int playLength = (actualEndOffset - actualStartOffset) / sampleSize;
-
-	if (buffer->loop)
-	{
-		unsigned int loopBegin = buffer->startLoop / sampleSize;
-		unsigned int loopEnd = min(buffer->endLoop, buffer->endOffset) / sampleSize;
-
-		// Check if loop region is valid within play region
-		unsigned int playEnd = playBegin + playLength;
-
-		// Only enable looping if the ENTIRE loop region fits within the play region
-		if (loopBegin >= playBegin && loopEnd <= playEnd)
-		{
-			info("updateBufferNew: loop mode - full loop within play region");
-			buffer->xaBuffer.PlayBegin = playBegin;
-			buffer->xaBuffer.PlayLength = playLength;
-			buffer->xaBuffer.LoopBegin = loopBegin;
-			buffer->xaBuffer.LoopLength = loopEnd - loopBegin;
-			buffer->xaBuffer.LoopCount = XAUDIO2_LOOP_INFINITE;
-		}
-		else
-		{
-			// Loop region doesn't fit - play without looping to avoid XAudio2 error
-			info("updateBufferNew: loop region doesn't fit (loop %d-%d, play %d-%d), disabling loop for this segment", loopBegin, loopEnd, playBegin, playEnd);
-			buffer->xaBuffer.PlayBegin = playBegin;
-			buffer->xaBuffer.PlayLength = playLength;
-			buffer->xaBuffer.LoopBegin = 0;
-			buffer->xaBuffer.LoopLength = 0;
-			buffer->xaBuffer.LoopCount = 0;
-		}
-		buffer->xaBuffer.pContext = NULL;
-	}
-	else
-	{
-		info("updateBufferNew: no loop");
-		buffer->xaBuffer.PlayBegin = playBegin;
-		buffer->xaBuffer.PlayLength = playLength;
-		buffer->xaBuffer.LoopBegin = 0;
-		buffer->xaBuffer.LoopLength = 0;
-		buffer->xaBuffer.LoopCount = 0;
-		buffer->xaBuffer.pContext = NULL;
-	}
-
-	info("updateBufferNew: PlayBegin=%d, PlayLength=%d, LoopBegin=%d, LoopLength=%d",
-		buffer->xaBuffer.PlayBegin, buffer->xaBuffer.PlayLength,
-		buffer->xaBuffer.LoopBegin, buffer->xaBuffer.LoopLength);
-
-	HRESULT hr = buffer->xaVoice->SubmitSourceBuffer(&buffer->xaBuffer);
-	if (FAILED(hr))
-	{
-		info("updateBufferNew: SubmitSourceBuffer failed with HRESULT 0x%08x", hr);
-	}
-	else
-	{
-		info("updateBufferNew: Buffer submitted successfully");
-	}
+	// Submit using stable per-submit XAUDIO2_BUFFER context (and snapshot copy for user/mapped memory)
+	submitSegment(
+		buffer,
+		actualStartOffset,
+		actualEndOffset,
+		buffer->loop,
+		loopStart,
+		loopEnd
+	);
 }
 
 extern "C" {
@@ -676,8 +649,14 @@ extern "C" {
 		buffer->xaVoice = nullptr;
 		buffer->synth = nullptr;
 		buffer->region = nullptr;
+		buffer->loopCtx = SubmittedCtx{};
+		buffer->loopCtxActive = false;
+		buffer->loopCtx.persistent = true;
 
-		info("SEGAAPI_CreateBuffer: hHandle: %08X synth: %d, mem caller: %d, mem last: %d, mem alloc: %d, size: %d SampleRate: %d, byNumChans: %d, dwPriority: %d, dwSampleFormat: %d", buffer, (dwFlags & OPEN_HABUF_SYNTH_BUFFER), (dwFlags & OPEN_HABUF_ALLOC_USER_MEM) >> 1, (dwFlags & OPEN_HABUF_USE_MAPPED_MEM) >> 2, dwFlags == 0, pConfig->mapData.dwSize, pConfig->dwSampleRate, pConfig->byNumChans, pConfig->dwPriority, pConfig->dwSampleFormat);
+		info("SEGAAPI_CreateBuffer: hHandle: %08X synth: %d, mem caller: %d, mem last: %d, mem alloc: %d, size: %d SampleRate: %d, byNumChans: %d, dwPriority: %d, dwSampleFormat: %d",
+			buffer, (dwFlags & OPEN_HABUF_SYNTH_BUFFER),
+			(dwFlags & OPEN_HABUF_ALLOC_USER_MEM) >> 1, (dwFlags & OPEN_HABUF_USE_MAPPED_MEM) >> 2,
+			dwFlags == 0, pConfig->mapData.dwSize, pConfig->dwSampleRate, pConfig->byNumChans, pConfig->dwPriority, pConfig->dwSampleFormat);
 
 		buffer->playing = false;
 		buffer->callback = pCallback;
@@ -752,7 +731,6 @@ extern "C" {
 		buffer->userData = hUserData;
 		return OPEN_SEGA_SUCCESS;
 	}
-
 
 	__declspec(dllexport) void* SEGAAPI_GetUserData(void* hHandle)
 	{
@@ -996,7 +974,8 @@ extern "C" {
 		UINT64 bytePosition = (vs.SamplesPlayed * (buffer->xaFormat.wBitsPerSample / 8) * buffer->xaFormat.nChannels);
 		unsigned int result = (unsigned int)(bytePosition % buffer->size);
 
-		info("SEGAAPI_GetPlaybackPosition: Handle: %08X Samples played: %08d BitsPerSample %08d/%08d nChannels %08d bufferSize %08d Result: %08X", hHandle, vs.SamplesPlayed, buffer->xaFormat.wBitsPerSample, (buffer->xaFormat.wBitsPerSample / 8), buffer->xaFormat.nChannels, buffer->size, result);
+		info("SEGAAPI_GetPlaybackPosition: Handle: %08X Samples played: %08d BitsPerSample %08d/%08d nChannels %08d bufferSize %08d Result: %08X",
+			hHandle, vs.SamplesPlayed, buffer->xaFormat.wBitsPerSample, (buffer->xaFormat.wBitsPerSample / 8), buffer->xaFormat.nChannels, buffer->size, result);
 
 		return result;
 	}
@@ -1041,7 +1020,7 @@ extern "C" {
 		}
 
 		updateRouting(buffer);
-		updateBufferNew(buffer, -1, -1);
+		updateBufferNew(buffer, (unsigned int)-1, (size_t)-1);
 
 		buffer->playing = true;
 		buffer->paused = false;
@@ -1064,7 +1043,13 @@ extern "C" {
 		OPEN_segaapiBuffer_t* buffer = (OPEN_segaapiBuffer_t*)hHandle;
 		buffer->playing = false;
 		buffer->paused = false;
+
+		// Stop + flush to release loop ctx pointers, then free loop snapshot if any
 		CHECK_HR(buffer->xaVoice->Stop());
+		buffer->xaVoice->FlushSourceBuffers();
+		buffer->loopCtxActive = false;
+		freeOwnedAudio(buffer->loopCtx);
+
 		return OPEN_SEGA_SUCCESS;
 	}
 
@@ -1084,7 +1069,6 @@ extern "C" {
 			return OPEN_HAWOSTATUS_PAUSE;
 		}
 
-		// XA2 TODO
 		XAUDIO2_VOICE_STATE vs;
 		buffer->xaVoice->GetState(&vs);
 
@@ -1127,8 +1111,11 @@ extern "C" {
 		if (bSet)
 		{
 			buffer->playing = false;
-			buffer->xaVoice->FlushSourceBuffers();
 			buffer->xaVoice->Stop();
+			buffer->xaVoice->FlushSourceBuffers();
+
+			buffer->loopCtxActive = false;
+			freeOwnedAudio(buffer->loopCtx);
 		}
 
 		return OPEN_SEGA_SUCCESS;
@@ -1148,6 +1135,12 @@ extern "C" {
 
 		if (buffer->xaVoice)
 		{
+			// Stop/flush to ensure loop ctx is not in use, then free snapshot
+			buffer->xaVoice->Stop();
+			buffer->xaVoice->FlushSourceBuffers();
+			buffer->loopCtxActive = false;
+			freeOwnedAudio(buffer->loopCtx);
+
 			buffer->xaVoice->DestroyVoice();
 		}
 
@@ -1171,11 +1164,9 @@ extern "C" {
 		return OPEN_SEGA_SUCCESS;
 	}
 
-	__declspec(dllexport) int SEGAAPI_SetGlobalEAXProperty(GUID * guid, unsigned long ulProperty, void * pData, unsigned long ulDataSize)
+	__declspec(dllexport) int SEGAAPI_SetGlobalEAXProperty(GUID* guid, unsigned long ulProperty, void* pData, unsigned long ulDataSize)
 	{
 		info("SEGAAPI_SetGlobalEAXProperty:");
-
-		// Everything is fine
 		return TRUE;
 	}
 
@@ -1189,7 +1180,6 @@ extern "C" {
 
 		XAUDIO2_DEBUG_CONFIGURATION cfg = { 0 };
 		cfg.TraceMask = XAUDIO2_LOG_ERRORS;
-		//cfg.BreakMask = XAUDIO2_LOG_ERRORS;
 		g_xa2->SetDebugConfiguration(&cfg);
 
 		CHECK_HR(g_xa2->CreateMasteringVoice(&g_masteringVoice));
@@ -1218,8 +1208,6 @@ extern "C" {
 
 			levelMatrix[2] = lfe;
 
-			// TODO: surround data - SetOutputMatrix order is somewhat unclear :/
-
 			g_submixVoices[index]->SetOutputMatrix(g_masteringVoice, 1, numChannels, levelMatrix);
 		};
 
@@ -1242,7 +1230,6 @@ extern "C" {
 			g_submixVoice->DestroyVoice();
 		}
 
-		// TODO: deinit XA2
 		return OPEN_SEGA_SUCCESS;
 	}
 
@@ -1319,7 +1306,7 @@ extern "C" {
 		return OPEN_SEGA_SUCCESS;
 	}
 
-	__declspec(dllexport) OPEN_SEGASTATUS SEGAAPI_SetSynthParam(void* hHandle, OPEN_HASYNTHPARAMSEXT param, int lPARWValue)
+	__declspec(dllexport) OPEN_SEGASTATUS SEGAAPI_SetSynthParam(OPEN_segaapiBuffer_t* hHandle, OPEN_HASYNTHPARAMSEXT param, int lPARWValue)
 	{
 		if (hHandle == NULL)
 		{
@@ -1335,106 +1322,15 @@ extern "C" {
 			return OPEN_SEGAERR_BAD_PARAM;
 		}
 
-		enum
-		{
-			StartAddrsOffset,
-			EndAddrsOffset,
-			StartloopAddrsOffset,
-			EndloopAddrsOffset,
-			StartAddrsCoarseOffset,
-			ModLfoToPitch,
-			VibLfoToPitch,
-			ModEnvToPitch,
-			InitialFilterFc,
-			InitialFilterQ,
-			ModLfoToFilterFc,
-			ModEnvToFilterFc,
-			EndAddrsCoarseOffset,
-			ModLfoToVolume,
-			Unused1,
-			ChorusEffectsSend,
-			ReverbEffectsSend,
-			Pan,
-			Unused2,
-			Unused3,
-			Unused4,
-			DelayModLFO,
-			FreqModLFO,
-			DelayVibLFO,
-			FreqVibLFO,
-			DelayModEnv,
-			AttackModEnv,
-			HoldModEnv,
-			DecayModEnv,
-			SustainModEnv,
-			ReleaseModEnv,
-			KeynumToModEnvHold,
-			KeynumToModEnvDecay,
-			DelayVolEnv,
-			AttackVolEnv,
-			HoldVolEnv,
-			DecayVolEnv,
-			SustainVolEnv,
-			ReleaseVolEnv,
-			KeynumToVolEnvHold,
-			KeynumToVolEnvDecay,
-			Instrument,
-			Reserved1,
-			KeyRange,
-			VelRange,
-			StartloopAddrsCoarseOffset,
-			Keynum,
-			Velocity,
-			InitialAttenuation,
-			Reserved2,
-			EndloopAddrsCoarseOffset,
-			CoarseTune,
-			FineTune,
-			SampleID,
-			SampleModes,
-			Reserved3,
-			ScaleTuning,
-			ExclusiveClass,
-			OverridingRootKey,
-			Unused5,
-			EndOper
-		};
-
 		int mapping[26] = {
-			InitialAttenuation, ///< 0,         0x00,  initialAttenuation
-			FineTune, ///< 1,         0x01,  fineTune + coarseTune * 100
-			InitialFilterFc, ///< 2,         0x02,  initialFilterFc
-			InitialFilterQ, ///< 3,         0x03,  initialFilterQ
-			DelayVolEnv, ///< 4,         0x04,  delayVolEnv
-			AttackVolEnv, ///< 5,         0x05,  attackVolEnv
-			HoldVolEnv, ///< 6,         0x06,  holdVolEnv
-			DecayVolEnv, ///< 7,         0x07,  decayVolEnv
-			SustainVolEnv, ///< 8,         0x08,  sustainVolEnv
-			ReleaseVolEnv, ///< 9,         0x09,  releaseVolEnv
-			DelayModEnv, ///< 10,        0x0A,  delayModEnv
-			AttackModEnv, ///< 11,        0x0B,  attackModEnv
-			HoldModEnv, ///< 12,        0x0C,  holdModEnv
-			DecayModEnv, ///< 13,        0x0D,  decayModEnv
-			SustainModEnv, ///< 14,        0x0E,  sustainModEnv
-			ReleaseModEnv, ///< 15,        0x0F,  releaseModEnv
-			DelayModLFO, ///< 16,        0x10,  delayModLFO
-			FreqModLFO, ///< 17,        0x11,  freqModLFO
-			DelayVibLFO, ///< 18,        0x12,  delayVibLFO
-			FreqVibLFO, ///< 19,        0x13,  freqVibLFO
-			ModLfoToPitch, ///< 20,        0x14,  modLfoToPitch
-			VibLfoToPitch, ///< 21,        0x15,  vibLfoToPitch
-			ModLfoToFilterFc, ///< 22,        0x16,  modLfoToFilterFc
-			ModLfoToVolume, ///< 23,        0x17,  modLfoToVolume
-			ModEnvToPitch, ///< 24,        0x18,  modEnvToPitch
-			ModEnvToFilterFc ///< 25,        0x19,  modEnvToFilterFc
+			48, 51, 8, 9, 32, 33, 34, 35, 36, 37,
+			30, 31, 32, 33, 34, 35, 21, 22, 23, 24,
+			5, 6, 10, 13, 7, 11
 		};
 
 		int realParam = mapping[param];
 
 		OPEN_segaapiBuffer_t* buffer = (OPEN_segaapiBuffer_t*)hHandle;
-		//tsf_hydra_genamount amount;
-		//amount.shortAmount = lPARWValue;
-		//tsf_region_operator(buffer->region, realParam, &amount);
 
 		if (param == OPEN_HAVP_ATTENUATION)
 		{
@@ -1455,7 +1351,7 @@ extern "C" {
 		return OPEN_SEGA_SUCCESS;
 	}
 
-	__declspec(dllexport) int SEGAAPI_GetSynthParam(void * hHandle, OPEN_HASYNTHPARAMSEXT param)
+	__declspec(dllexport) int SEGAAPI_GetSynthParam(void* hHandle, OPEN_HASYNTHPARAMSEXT param)
 	{
 		if (hHandle == NULL)
 		{
@@ -1465,7 +1361,7 @@ extern "C" {
 
 		info("SEGAAPI_GetSynthParam: hHandle: %08X OPEN_HASYNTHPARAMSEXT: %08X", hHandle, param);
 
-		return 0; //todo not sure if actually used
+		return 0;
 	}
 
 	__declspec(dllexport) OPEN_SEGASTATUS SEGAAPI_SetSynthParamMultiple(void* hHandle, unsigned int dwNumParams, OPEN_SynthParamSet* pSynthParams)
@@ -1486,7 +1382,7 @@ extern "C" {
 
 		for (unsigned int i = 0; i < dwNumParams; i++)
 		{
-			SEGAAPI_SetSynthParam(hHandle, pSynthParams[i].param, pSynthParams[i].lPARWValue);
+			SEGAAPI_SetSynthParam((OPEN_segaapiBuffer_t*)hHandle, pSynthParams[i].param, pSynthParams[i].lPARWValue);
 		}
 
 		return OPEN_SEGA_SUCCESS;
@@ -1511,7 +1407,6 @@ extern "C" {
 		}
 
 		buffer->channelVolumes[dwChannel] = dwVolume / (float)0xFFFFFFFF;
-		updateRouting(buffer);
 		return OPEN_SEGA_SUCCESS;
 	}
 
@@ -1533,7 +1428,7 @@ extern "C" {
 			return 0;
 		}
 
-		return buffer->channelVolumes[dwChannel];
+		return (unsigned int)(buffer->channelVolumes[dwChannel] * 0xFFFFFFFF);
 	}
 
 	__declspec(dllexport) OPEN_SEGASTATUS SEGAAPI_Pause(void* hHandle)
@@ -1568,18 +1463,18 @@ extern "C" {
 			return OPEN_SEGAERR_BAD_HANDLE;
 		}
 
-		info("SEGAAPI_PlayWithSetup: hHandle: %08X dwNumSendRouteParams: %d pSendRouteParams: %08X dwNumSendLevelParams: %d pSendLevelParams: %08X dwNumVoiceParams: %d pVoiceParams: %08X dwNumSynthParams: %d pSynthParams: %08X", hHandle, dwNumSendRouteParams, *pSendRouteParams, dwNumSendLevelParams, *pSendLevelParams, dwNumVoiceParams, *pVoiceParams, dwNumSynthParams, *pSynthParams);
-		info("dwNumSynthParams: %d", dwNumSynthParams);
+		info("SEGAAPI_PlayWithSetup: hHandle: %08X dwNumSendRouteParams: %d pSendRouteParams: %08X dwNumSendLevelParams: %d pSendLevelParams: %08X dwNumVoiceParams: %d pVoiceParams: %08X dwNumSynthParams: %d pSynthParams: %08X",
+			hHandle, dwNumSendRouteParams, pSendRouteParams, dwNumSendLevelParams, pSendLevelParams, dwNumVoiceParams, pVoiceParams, dwNumSynthParams, pSynthParams);
 
 		OPEN_segaapiBuffer_t* buffer = (OPEN_segaapiBuffer_t*)hHandle;
 		buffer->playWithSetup = true;
 
-		for (int i = 0; i < dwNumSendRouteParams; i++)
+		for (unsigned int i = 0; i < dwNumSendRouteParams; i++)
 		{
 			SEGAAPI_SetSendRouting(hHandle, pSendRouteParams[i].dwChannel, pSendRouteParams[i].dwSend, pSendRouteParams[i].dwDest);
 		}
 
-		for (int i = 0; i < dwNumSendLevelParams; i++)
+		for (unsigned int i = 0; i < dwNumSendLevelParams; i++)
 		{
 			SEGAAPI_SetSendLevel(hHandle, pSendLevelParams[i].dwChannel, pSendLevelParams[i].dwSend, pSendLevelParams[i].dwLevel);
 		}
@@ -1589,7 +1484,7 @@ extern "C" {
 		unsigned int loopState = 0;
 		unsigned int endOffset = 0;
 
-		for (int i = 0; i < dwNumVoiceParams; i++)
+		for (unsigned int i = 0; i < dwNumVoiceParams; i++)
 		{
 			switch (pVoiceParams[i].VoiceIoctl)
 			{
@@ -1621,11 +1516,12 @@ extern "C" {
 			}
 		}
 
-		info("Loopdata: hHandle: %08X, loopStart: %08X, loopEnd: %08X, endOffset: %08X, loopState: %d, size: %d", hHandle, loopStart, loopEnd, endOffset, loopState, buffer->size);
+		info("Loopdata: hHandle: %08X, loopStart: %08X, loopEnd: %08X, endOffset: %08X, loopState: %d, size: %d",
+			hHandle, loopStart, loopEnd, endOffset, loopState, (int)buffer->size);
 
-		for (int i = 0; i < dwNumSynthParams; i++)
+		for (unsigned int i = 0; i < dwNumSynthParams; i++)
 		{
-			SEGAAPI_SetSynthParam(hHandle, pSynthParams[i].param, pSynthParams[i].lPARWValue);
+			SEGAAPI_SetSynthParam((OPEN_segaapiBuffer_t*)hHandle, pSynthParams[i].param, pSynthParams[i].lPARWValue);
 		}
 
 		SEGAAPI_Play(hHandle);
